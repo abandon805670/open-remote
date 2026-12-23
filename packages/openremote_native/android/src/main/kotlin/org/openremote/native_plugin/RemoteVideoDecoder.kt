@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.util.Log
 import android.view.Choreographer
 import android.view.Surface
 import java.io.ByteArrayOutputStream
@@ -58,6 +59,8 @@ internal class RemoteVideoDecoder(
         vps = null
         sps = null
         pps = null
+        blacklistedAttempts.clear()
+        minInputBufferSize = 0
     }
 
     fun setHDRSurface(surface: Surface?) = synchronized(lock) {
@@ -91,6 +94,13 @@ internal class RemoteVideoDecoder(
     private var reportedName = ""
     @Volatile private var surfaceReady = true
     private var ptsUs = 0L
+    private var minInputBufferSize = 0
+    private var activeAttemptKey: String? = null
+    private var decoderStartedAtNs = 0L
+    private var framesQueuedSinceStart = 0
+    private var inputTimeoutsSinceStart = 0
+    @Volatile private var outputReceivedSinceStart = false
+    private val blacklistedAttempts = LinkedHashSet<String>()
     private val frameTimings = LinkedHashMap<Long, FrameLatencyAnchor>()
     private val receiveTimings = LinkedHashMap<Long, Long>()
     @Volatile private var receivePending = false
@@ -196,13 +206,31 @@ internal class RemoteVideoDecoder(
 
             val decoder = codec ?: return
             try {
+                var needed = 0
+                if (isSync) {
+                    if (vps != null && vps!!.isNotEmpty()) needed += vps!!.size + 4
+                    if (sps != null && sps!!.isNotEmpty()) needed += sps!!.size + 4
+                    if (pps != null && pps!!.isNotEmpty()) needed += pps!!.size + 4
+                }
+                for (slice in slices) {
+                    if (slice.isNotEmpty()) needed += slice.size + 4
+                }
                 val inputIndex = decoder.dequeueInputBuffer(10_000)
                 if (inputIndex < 0) {
+                    inputTimeoutsSinceStart++
+                    if (checkStalledDecoderLocked()) return
                     waitForKeyframeLocked()
                     drainLocked(decoder, waitFirstFrame = false)
                     return
                 }
                 val buf = checkNotNull(decoder.getInputBuffer(inputIndex))
+                if (buf.capacity() < needed) {
+                    Log.w("OpenRemote", "MediaCodec input buffer too small (${buf.capacity()} < $needed), reconfiguring")
+                    minInputBufferSize = maxOf(minInputBufferSize, needed * 2)
+                    resetLocked()
+                    waitForKeyframeLocked()
+                    return
+                }
                 buf.clear()
                 var total = 0
                 if (isSync) {
@@ -227,10 +255,16 @@ internal class RemoteVideoDecoder(
                     }
                 }
                 decoder.queueInputBuffer(inputIndex, 0, total, ptsUs, flags)
+                framesQueuedSinceStart++
                 expectKeyframe = false
                 if (isSync) stopRecoveryLocked()
                 drainLocked(decoder, waitFirstFrame = isSync || announcedW == 0)
-            } catch (_: Throwable) {
+                checkStalledDecoderLocked()
+            } catch (e: Throwable) {
+                Log.w("OpenRemote", "MediaCodec decode error (${activeAttemptKey ?: "unknown"}): ${e.javaClass.simpleName}: ${e.message}")
+                if (!outputReceivedSinceStart) {
+                    activeAttemptKey?.let { blacklistedAttempts.add(it) }
+                }
                 // An acquired input index may be unusable or partially filled.
                 resetLocked()
                 waitForKeyframeLocked()
@@ -293,27 +327,122 @@ internal class RemoteVideoDecoder(
         }
     }
 
+    private data class DecoderAttempt(
+        val name: String?,
+        val lowLatency: Boolean,
+        val priority: Boolean,
+        val includeCsd: Boolean,
+    ) {
+        val key: String get() = "${name ?: "default"}|ll=$lowLatency|p=$priority|csd=$includeCsd"
+    }
+
+    private fun checkStalledDecoderLocked(): Boolean {
+        if (outputReceivedSinceStart || codec == null) return false
+        val attemptKey = activeAttemptKey ?: return false
+        val elapsedMs = (System.nanoTime() - decoderStartedAtNs) / 1_000_000L
+        val stalled = (framesQueuedSinceStart >= 10 && elapsedMs >= 1_800L) ||
+            (inputTimeoutsSinceStart >= 15 && elapsedMs >= 1_500L)
+        if (!stalled) return false
+        Log.w(
+            "OpenRemote",
+            "Video decoder produced 0 output frames after ${elapsedMs}ms " +
+                "(queued=$framesQueuedSinceStart, timeouts=$inputTimeoutsSinceStart), " +
+                "blacklisting $attemptKey",
+        )
+        blacklistedAttempts.add(attemptKey)
+        resetLocked()
+        waitForKeyframeLocked()
+        return true
+    }
+
     private fun configureLocked(): Boolean {
         val spsBytes = sps ?: return false
         val ppsBytes = pps ?: return false
         val vpsBytes = if (hevc) (vps ?: return false) else null
         val mime = if (hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
-        val format = MediaFormat.createVideoFormat(mime, 1920, 1080)
-        if (hevc) {
-            val csd0 = ByteArrayOutputStream()
-            writeStartCode(csd0, vpsBytes!!)
-            writeStartCode(csd0, spsBytes)
-            writeStartCode(csd0, ppsBytes)
-            format.setByteBuffer("csd-0", ByteBuffer.wrap(csd0.toByteArray()))
-        } else {
-            val csd0 = ByteArrayOutputStream()
-            writeStartCode(csd0, spsBytes)
-            val csd1 = ByteArrayOutputStream()
-            writeStartCode(csd1, ppsBytes)
-            format.setByteBuffer("csd-0", ByteBuffer.wrap(csd0.toByteArray()))
-            format.setByteBuffer("csd-1", ByteBuffer.wrap(csd1.toByteArray()))
+        val buildFormat: (Boolean) -> MediaFormat = { includeCsd ->
+            MediaFormat.createVideoFormat(mime, 1920, 1080).also { format ->
+                if (includeCsd) {
+                    if (hevc) {
+                        val csd0 = ByteArrayOutputStream()
+                        writeStartCode(csd0, vpsBytes!!)
+                        writeStartCode(csd0, spsBytes)
+                        writeStartCode(csd0, ppsBytes)
+                        format.setByteBuffer("csd-0", ByteBuffer.wrap(csd0.toByteArray()))
+                    } else {
+                        val csd0 = ByteArrayOutputStream()
+                        writeStartCode(csd0, spsBytes)
+                        val csd1 = ByteArrayOutputStream()
+                        writeStartCode(csd1, ppsBytes)
+                        format.setByteBuffer("csd-0", ByteBuffer.wrap(csd0.toByteArray()))
+                        format.setByteBuffer("csd-1", ByteBuffer.wrap(csd1.toByteArray()))
+                    }
+                }
+                if (minInputBufferSize > 0) {
+                    format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, minInputBufferSize)
+                }
+            }
         }
-        return openDecoder(format, mime, if (hevc) "H.265" else "H.264")
+        return openStandardDecoder(buildFormat, mime, if (hevc) "H.265" else "H.264")
+    }
+
+    private fun openStandardDecoder(
+        buildFormat: (Boolean) -> MediaFormat,
+        mime: String,
+        videoName: String,
+    ): Boolean {
+        if (hdrRequest != null || trueColorRequest != null) {
+            return openDecoder(buildFormat(true), mime, videoName)
+        }
+        val surface = try { producer.surface } catch (_: Throwable) { return false }
+        if (!surface.isValid) return false
+
+        val candidates = candidateDecoders(mime)
+        val attempts = ArrayList<DecoderAttempt>(candidates.size * 3 + 2)
+        for (info in candidates) {
+            val supportsLowLatency = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && isHardware(info) &&
+                runCatching {
+                    info.getCapabilitiesForType(mime)
+                        .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+                }.getOrDefault(false)
+            if (supportsLowLatency) {
+                attempts.add(DecoderAttempt(info.name, lowLatency = true, priority = true, includeCsd = true))
+            }
+            attempts.add(DecoderAttempt(info.name, lowLatency = false, priority = false, includeCsd = true))
+            attempts.add(DecoderAttempt(info.name, lowLatency = false, priority = false, includeCsd = false))
+        }
+        attempts.add(DecoderAttempt(null, lowLatency = false, priority = false, includeCsd = true))
+        attempts.add(DecoderAttempt(null, lowLatency = false, priority = false, includeCsd = false))
+
+        var viable = attempts.filterNot { blacklistedAttempts.contains(it.key) }
+        if (viable.isEmpty()) {
+            blacklistedAttempts.clear()
+            viable = attempts
+        }
+
+        for (attempt in viable) {
+            val created = try {
+                if (attempt.name != null) MediaCodec.createByCodecName(attempt.name)
+                else MediaCodec.createDecoderByType(mime)
+            } catch (e: Throwable) {
+                Log.w("OpenRemote", "Failed to create decoder ${attempt.key}: ${e.javaClass.simpleName}: ${e.message}")
+                blacklistedAttempts.add(attempt.key)
+                continue
+            }
+            val format = buildFormat(attempt.includeCsd)
+            if (attempt.priority) {
+                format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+            }
+            if (attempt.lowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            }
+            if (startDecoder(created, format, surface, videoName, attempt.key)) {
+                Log.i("OpenRemote", "Started video decoder: ${attempt.key}")
+                return true
+            }
+            blacklistedAttempts.add(attempt.key)
+        }
+        return false
     }
 
     private fun openDecoder(format: MediaFormat, mime: String, videoName: String): Boolean {
@@ -345,15 +474,11 @@ internal class RemoteVideoDecoder(
         }
         val surface = try { producer.surface } catch (_: Throwable) { return false }
         if (!surface.isValid) return false
-        format.setInteger(MediaFormat.KEY_PRIORITY, 0)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-        }
 
         if (mime == MediaFormat.MIMETYPE_VIDEO_AV1) {
             for (name in av1HardwareDecoders()) {
                 val created = try { MediaCodec.createByCodecName(name) } catch (_: Throwable) { continue }
-                if (startDecoder(created, format, surface, videoName)) return true
+                if (startDecoder(created, format, surface, videoName, "$name|av1")) return true
             }
             return false
         }
@@ -372,7 +497,11 @@ internal class RemoteVideoDecoder(
     }
 
     private fun startDecoder(
-        created: MediaCodec, format: MediaFormat, surface: android.view.Surface, videoName: String,
+        created: MediaCodec,
+        format: MediaFormat,
+        surface: android.view.Surface,
+        videoName: String,
+        attemptKey: String? = null,
     ): Boolean {
         return try {
             val request = hdrRequest
@@ -382,6 +511,11 @@ internal class RemoteVideoDecoder(
             created.configure(format, surface, null, 0)
             created.start()
             codec = created
+            activeAttemptKey = attemptKey
+            decoderStartedAtNs = System.nanoTime()
+            framesQueuedSinceStart = 0
+            inputTimeoutsSinceStart = 0
+            outputReceivedSinceStart = false
             startOutputThread(created)
             if (request != null) check(installFrameListener(created, request))
             else if (onFirstSurfaceFrame != null) installFrameListener(created, null)
@@ -400,7 +534,9 @@ internal class RemoteVideoDecoder(
                 if (trueColorRequest == null) onDecoderName(label)
             }
             true
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            val tag = attemptKey ?: runCatching { created.name }.getOrDefault("codec")
+            Log.w("OpenRemote", "MediaCodec start failed ($tag): ${e.javaClass.simpleName}: ${e.message}")
             try { created.release() } catch (_: Throwable) {}
             false
         }
@@ -445,6 +581,13 @@ internal class RemoteVideoDecoder(
                 outIndex >= 0 -> {
                     noteDecoded(decoder, info.presentationTimeUs)
                     val render = codec === decoder && rejectedOutput !== decoder
+                    if (render && (announcedW == 0 || announcedH == 0)) {
+                        try { formatChanged(decoder) } catch (_: Throwable) {}
+                        if (announcedW == 0 || announcedH == 0) {
+                            announcedW = 1920
+                            announcedH = 1080
+                        }
+                    }
                     decoder.releaseOutputBuffer(outIndex, render)
                     if (render) renderedOutput()
                 }
@@ -561,6 +704,13 @@ internal class RemoteVideoDecoder(
                         outIndex >= 0 -> {
                             noteDecoded(decoder, info.presentationTimeUs)
                             val render = codec === decoder && rejectedOutput !== decoder
+                            if (render && (announcedW == 0 || announcedH == 0)) {
+                                try { formatChanged(decoder) } catch (_: Throwable) {}
+                                if (announcedW == 0 || announcedH == 0) {
+                                    announcedW = 1920
+                                    announcedH = 1080
+                                }
+                            }
                             if (render && smooth) pace(decoder, outIndex) else {
                                 decoder.releaseOutputBuffer(outIndex, render)
                                 if (render) renderedOutput()
@@ -620,6 +770,7 @@ internal class RemoteVideoDecoder(
     private var deliveredW = 0
     private var deliveredH = 0
     private fun renderedOutput() {
+        outputReceivedSinceStart = true
         val w = announcedW
         val h = announcedH
         if (w > 0 && h > 0 && (deliveredW != w || deliveredH != h)) {
@@ -636,6 +787,12 @@ internal class RemoteVideoDecoder(
         receiveTimings.clear()
         receivePending = false
         frameListenerCodec = null
+        activeAttemptKey = null
+        decoderStartedAtNs = 0L
+        framesQueuedSinceStart = 0
+        inputTimeoutsSinceStart = 0
+        outputReceivedSinceStart = false
+        reportedName = ""
         val old = codec
         codec = null
         outputCodec = null
@@ -750,15 +907,24 @@ internal class RemoteVideoDecoder(
             }
         }
 
-        private fun findPreferredDecoder(mime: String): String? {
+        private fun candidateDecoders(mime: String): List<MediaCodecInfo> {
             return try {
                 val matching = regularCodecInfos.filter { info ->
-                    !info.isEncoder && info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+                    !info.isEncoder &&
+                        !(Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.isAlias) &&
+                        !info.name.endsWith(".secure", ignoreCase = true) &&
+                        info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
                 }
-                matching.firstOrNull { isHardware(it) }?.name ?: matching.firstOrNull()?.name
+                val hardware = matching.filter { isHardware(it) }
+                val software = matching.filterNot { isHardware(it) }
+                hardware + software
             } catch (_: Throwable) {
-                null
+                emptyList()
             }
+        }
+
+        private fun findPreferredDecoder(mime: String): String? {
+            return candidateDecoders(mime).firstOrNull()?.name
         }
 
         private fun av1SequenceHeader(frame: ByteArray): ByteArray? {

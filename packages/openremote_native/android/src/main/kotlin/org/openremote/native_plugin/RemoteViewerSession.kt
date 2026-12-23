@@ -67,6 +67,9 @@ internal class RemoteViewerSession(
     // (e.g. 592 rows for a 580-row picture). setSize alone cannot crop it.
     // SurfaceTexture carries the codec crop in its per-frame UV transform.
     private class VideoTexture(private val entry: TextureRegistry.SurfaceTextureEntry) : VideoOutput {
+        init {
+            entry.surfaceTexture().setDefaultBufferSize(1920, 1080)
+        }
         override val surface = Surface(entry.surfaceTexture())
         fun id() = entry.id()
 

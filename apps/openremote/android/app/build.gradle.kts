@@ -54,9 +54,8 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId = "org.openremote.app"
-        manifestPlaceholders["appLabel"] = "@string/app_name"
+        applicationId = "org.openremote.app.hwfix"
+        manifestPlaceholders["appLabel"] = "OpenRemote 修复版"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = maxOf(flutter.minSdkVersion, 24)

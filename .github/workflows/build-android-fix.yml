@@ -1,0 +1,101 @@
+name: Build Android Huawei Fix APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - huawei-decoder-fix
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    name: Build Android arm64 APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      FLUTTER_SUPPRESS_ANALYTICS: 'true'
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.1'
+          channel: stable
+          cache: false
+
+      - name: Ensure Android NDK and SDK licenses
+        run: |
+          echo "ANDROID_HOME=${ANDROID_HOME:-}"
+          echo "ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-}"
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          if [ -z "${ANDROID_NDK_HOME:-}" ] || [ ! -d "${ANDROID_NDK_HOME:-}" ]; then
+            if [ -d "${ANDROID_HOME}/ndk" ] && [ -n "$(ls -A "${ANDROID_HOME}/ndk" 2>/dev/null)" ]; then
+              NDK_DIR="${ANDROID_HOME}/ndk/$(ls -1 "${ANDROID_HOME}/ndk" | sort -V | tail -n 1)"
+              echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+            else
+              yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018"
+              echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+            fi
+          fi
+
+      - name: Build Android Go core library (arm64-v8a)
+        run: |
+          go mod download
+          ./scripts/build-android-core.sh arm64-v8a
+          ls -lh packages/openremote_native/android/src/main/jniLibs/arm64-v8a/libopenremote_viewer_core.so
+
+      - name: Fetch fonts and Flutter dependencies
+        run: |
+          ./scripts/fetch-fonts.sh
+          (cd apps/openremote && flutter pub get --enforce-lockfile)
+
+      - name: Generate release keystore for side-by-side test APK
+        run: |
+          KEYSTORE="$RUNNER_TEMP/openremote-hwfix.jks"
+          keytool -genkeypair -v \
+            -keystore "$KEYSTORE" \
+            -storetype PKCS12 \
+            -storepass openremotefix \
+            -keypass openremotefix \
+            -alias hwfix \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 3650 \
+            -dname "CN=OpenRemote Huawei Fix, O=LocalBuild"
+          keytool -exportcert -keystore "$KEYSTORE" -storepass openremotefix -alias hwfix -file "$RUNNER_TEMP/cert.der"
+          CERT_SHA256="$(sha256sum "$RUNNER_TEMP/cert.der" | awk '{print $1}')"
+          echo "OPENREMOTE_ANDROID_KEYSTORE=$KEYSTORE" >> "$GITHUB_ENV"
+          echo "OPENREMOTE_ANDROID_STORE_PASSWORD=openremotefix" >> "$GITHUB_ENV"
+          echo "OPENREMOTE_ANDROID_KEY_ALIAS=hwfix" >> "$GITHUB_ENV"
+          echo "OPENREMOTE_ANDROID_KEY_PASSWORD=openremotefix" >> "$GITHUB_ENV"
+          echo "OPENREMOTE_ANDROID_CERT_SHA256=$CERT_SHA256" >> "$GITHUB_ENV"
+
+      - name: Build Android arm64 APK
+        working-directory: apps/openremote
+        run: |
+          flutter build apk --release --no-pub --target-platform android-arm64
+          cp build/app/outputs/flutter-apk/app-release.apk "$RUNNER_TEMP/OpenRemote-huawei-fix-arm64.apk"
+          ls -lh "$RUNNER_TEMP/OpenRemote-huawei-fix-arm64.apk"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openremote-huawei-fix-apk
+          path: ${{ runner.temp }}/OpenRemote-huawei-fix-arm64.apk
+          retention-days: 7
